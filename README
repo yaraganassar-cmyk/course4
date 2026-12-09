@@ -1,0 +1,12 @@
+# Practical Machine Learning: Course Project
+
+Predicting how well six participants performed barbell lifts (the `classe` variable) from accelerometer data on the belt, forearm, arm and dumbbell.
+
+* `PML_Project.Rmd`: R Markdown source of the analysis
+* `PML_Project.html`: compiled report
+* `PML_Project.md`: Markdown version, readable directly on GitHub
+
+Compiled report online: https://YOUR-GITHUB-USERNAME.github.io/YOUR-REPO-NAME/PML_Project.html
+
+Data source: Velloso, E.; Bulling, A.; Gellersen, H.; Ugulino, W.; Fuks, H. Qualitative Activity Recognition of Weight Lifting Exercises. Proceedings of Augmented Human '13. Stuttgart, Germany: ACM, 2013. http://groupware.les.inf.puc-rio.br/har
+
