@@ -1,0 +1,183 @@
+---
+title: "Predicting Exercise Quality from Wearable Sensor Data"
+author: "Yara Nassar"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    keep_md: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, cache = TRUE)
+```
+
+## 1. Overview
+
+Six participants performed barbell lifts correctly and incorrectly in five different ways while wearing accelerometers on the belt, forearm, arm and dumbbell. The goal is to predict the manner of exercise, the `classe` variable (A = correct execution; B to E = four common mistakes), from the sensor readings.
+
+In short, the approach is:
+
+1. Remove columns that are mostly missing, have near-zero variance, or are bookkeeping fields (IDs, names, timestamps).
+2. Hold out 30% of the training data as a validation set that is never used during model fitting.
+3. Fit two candidate models with 5-fold cross validation: a single decision tree and a random forest.
+4. Pick the model with the best cross-validated accuracy and estimate its out-of-sample error on the held-out validation set.
+5. Use the chosen model to predict the 20 test cases.
+
+## 2. Data
+
+```{r libraries}
+library(caret)
+library(randomForest)
+library(rpart)
+library(rpart.plot)
+```
+
+```{r load}
+trainUrl <- "https://d396qusza40orc.cloudfront.net/predmachlearn/pml-training.csv"
+testUrl  <- "https://d396qusza40orc.cloudfront.net/predmachlearn/pml-testing.csv"
+if (!file.exists("pml-training.csv")) download.file(trainUrl, "pml-training.csv")
+if (!file.exists("pml-testing.csv"))  download.file(testUrl,  "pml-testing.csv")
+
+# Empty strings and Excel division errors are treated as missing
+training <- read.csv("pml-training.csv", na.strings = c("NA", "", "#DIV/0!"))
+testing  <- read.csv("pml-testing.csv",  na.strings = c("NA", "", "#DIV/0!"))
+training$classe <- factor(training$classe)
+
+dim(training); dim(testing)
+table(training$classe)
+```
+
+The training set has `r nrow(training)` observations of `r ncol(training)` variables. The five classes are reasonably balanced, so overall accuracy is a sensible performance measure.
+
+## 3. Cleaning and feature selection
+
+Three kinds of columns are removed:
+
+* **Mostly missing columns.** Many variables (e.g. `kurtosis_`, `skewness_`, `max_`, `avg_`) are summary statistics that are only filled in at the end of each time window. They are missing in almost every row, and in all 20 test cases, so they cannot help prediction.
+* **Bookkeeping columns.** The first seven columns (`X`, `user_name`, timestamps and window indicators) describe how the data were recorded, not how the lift was performed. `X` is just the row number and is perfectly ordered by `classe` in the training file, so keeping it would produce a model that looks perfect but has learned nothing real.
+* **Near-zero variance columns.** Checked as a safeguard.
+
+```{r clean}
+naShare  <- colMeans(is.na(training))
+keepCols <- names(naShare[naShare < 0.95])
+training <- training[, keepCols]
+training <- training[, -(1:7)]
+
+nzv <- nearZeroVar(training)
+if (length(nzv) > 0) training <- training[, -nzv]
+
+dim(training)
+```
+
+After cleaning, `r ncol(training) - 1` sensor-based predictors remain (roll, pitch, yaw, total acceleration, and the x/y/z gyroscope, accelerometer and magnetometer readings for each of the four sensors).
+
+## 4. Data splitting and cross validation
+
+The cleaned training data are split 70/30. The 70% part (`trainSet`) is used to fit and tune models, using 5-fold cross validation inside `caret::train`. The 30% part (`validSet`) is touched only once, at the end, to estimate out-of-sample error for the chosen model. This gives two layers of protection against overfitting: cross validation for model choice, and an untouched hold-out set for the final error estimate.
+
+```{r split}
+set.seed(2026)
+inTrain  <- createDataPartition(training$classe, p = 0.7, list = FALSE)
+trainSet <- training[inTrain, ]
+validSet <- training[-inTrain, ]
+
+cvControl <- trainControl(method = "cv", number = 5)
+c(train = nrow(trainSet), validation = nrow(validSet))
+```
+
+Five folds were chosen as a balance between a reliable error estimate and computing time (10 folds gives very similar estimates on a data set this size but takes twice as long).
+
+## 5. Model building
+
+### 5.1 Decision tree (baseline)
+
+A single classification tree is easy to interpret and quick to fit, so it serves as a baseline.
+
+```{r tree}
+set.seed(2026)
+modTree <- train(classe ~ ., data = trainSet, method = "rpart",
+                 trControl = cvControl, tuneLength = 10)
+treeCV  <- max(modTree$results$Accuracy)
+treeCV
+```
+
+```{r treeplot, fig.width = 10, fig.height = 6, fig.cap = "Figure 1. Final decision tree (baseline model)."}
+rpart.plot(modTree$finalModel, type = 2, fallen.leaves = TRUE, cex = 0.55)
+```
+
+The tree reaches a cross-validated accuracy of only `r round(100 * treeCV, 1)`%. A single tree has to split on a few variables at a time, which is too coarse for the subtle differences between the mistake classes.
+
+### 5.2 Random forest
+
+A random forest averages many trees grown on bootstrap samples, each using a random subset of predictors at every split. This reduces variance, handles interactions between sensors automatically, and does not require the predictors to be scaled or normally distributed. These properties fit noisy, correlated sensor data well, which is why it was chosen as the main candidate. The number of trees is set to 150 to keep the run time reasonable; accuracy levels off well before that.
+
+```{r rf}
+set.seed(2026)
+modRF <- train(classe ~ ., data = trainSet, method = "rf",
+               trControl = cvControl, ntree = 150, importance = TRUE)
+modRF
+rfCV <- max(modRF$results$Accuracy)
+```
+
+The best random forest (`mtry = ` `r modRF$bestTune$mtry`) has a cross-validated accuracy of `r round(100 * rfCV, 2)`%, far above the decision tree.
+
+```{r cvcompare}
+data.frame(Model = c("Decision tree", "Random forest"),
+           CV_Accuracy = round(c(treeCV, rfCV), 4))
+```
+
+The random forest is selected as the final model.
+
+## 6. Expected out-of-sample error
+
+Cross-validated accuracy was used to choose the model, so it is slightly optimistic. The honest estimate comes from the validation set, which played no part in fitting or choosing the model.
+
+```{r validate}
+predValid <- predict(modRF, newdata = validSet)
+cmRF      <- confusionMatrix(predValid, validSet$classe)
+cmRF$table
+accRF   <- unname(cmRF$overall["Accuracy"])
+accLow  <- unname(cmRF$overall["AccuracyLower"])
+accHigh <- unname(cmRF$overall["AccuracyUpper"])
+oosErr  <- 1 - accRF
+```
+
+On the `r nrow(validSet)` held-out observations, the random forest has an accuracy of **`r round(100 * accRF, 2)`%** (95% CI `r round(100 * accLow, 2)`% to `r round(100 * accHigh, 2)`%).
+
+**The expected out-of-sample error is therefore about `r round(100 * oosErr, 2)`%** (between `r round(100 * (1 - accHigh), 2)`% and `r round(100 * (1 - accLow), 2)`%). The random forest's own out-of-bag error estimate (`r round(100 * tail(modRF$finalModel$err.rate[, "OOB"], 1), 2)`%) agrees closely, which gives extra confidence in this figure. With an error rate this low, the expected number of wrong predictions among the 20 test cases is `r round(20 * oosErr, 2)`, so most likely all 20 will be correct.
+
+```{r varimp, fig.width = 8, fig.height = 5, fig.cap = "Figure 2. Top 15 predictors by importance in the random forest."}
+plot(varImp(modRF), top = 15)
+```
+
+Belt sensor readings (`roll_belt`, `yaw_belt`, `pitch_belt`) and the dumbbell magnetometer are among the most important predictors, which makes physical sense: several of the mistake classes involve throwing the hips forward or lifting the dumbbell only halfway.
+
+## 7. Prediction on the 20 test cases
+
+The test set is reduced to exactly the predictors used in training before predicting.
+
+```{r predict}
+testClean   <- testing[, names(training)[names(training) != "classe"]]
+predictions <- predict(modRF, newdata = testClean)
+data.frame(problem_id = testing$problem_id, prediction = predictions)
+```
+
+These 20 predictions are submitted to the Course Project Prediction Quiz.
+
+## 8. Summary of choices
+
+| Choice | Reason |
+|---|---|
+| Dropped columns with over 95% missing values | Window-level summaries, missing in all test cases |
+| Dropped the first 7 columns | Recording metadata; `X` leaks the class through row order |
+| 70/30 train/validation split | Untouched hold-out set for an honest error estimate |
+| 5-fold cross validation | Model selection and tuning without touching the hold-out set |
+| Random forest over decision tree | Much higher CV accuracy; robust to noisy, correlated sensors |
+| 150 trees | Accuracy stabilises well before this; keeps run time low |
+
+## Data source and citation
+
+The data come from the Weight Lifting Exercises dataset (http://groupware.les.inf.puc-rio.br/har):
+
+Velloso, E.; Bulling, A.; Gellersen, H.; Ugulino, W.; Fuks, H. *Qualitative Activity Recognition of Weight Lifting Exercises.* Proceedings of the 4th International Conference in Cooperation with SIGCHI (Augmented Human '13). Stuttgart, Germany: ACM, 2013.
